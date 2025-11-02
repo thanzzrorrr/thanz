@@ -1,0 +1,407 @@
+-- paste setelah: local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+local replicatedStorage = game:GetService("ReplicatedStorage")
+
+-- fallback nama API WindUI handling (deteksi beberapa kemungkinan)
+local UI = WindUI or (typeof(WindUI) == "table" and WindUI) or _G.WindUI
+-- If WindUI returns a function or has CreateWindow method, handle both.
+local WindWindow
+if UI then
+    if type(UI.CreateWindow) == "function" then
+        WindWindow = UI:CreateWindow({Title = "Webhook Settings"})
+    elseif type(UI.Create) == "function" then
+        WindWindow = UI:Create("Window", {Title = "Webhook Settings"})
+    else
+        -- try common return: UI() -> window
+        local ok, w = pcall(function() return UI end)
+        WindWindow = ok and w or nil
+    end
+end
+
+-- If WindWindow still nil, create a very small fallback using ScreenGui (so features still usable)
+local fallbackGui
+if not WindWindow then
+    fallbackGui = Instance.new("ScreenGui")
+    fallbackGui.Name = "WebhookFallbackUI"
+    fallbackGui.ResetOnSpawn = false
+    fallbackGui.Parent = player:WaitForChild("PlayerGui")
+    -- We won't build full GUI here to avoid complexity; user should use WindUI loader normally.
+end
+
+-- ========== WEBHOOK CONFIG & SENDER ==========
+getgenv().webhookSetting = getgenv().webhookSetting or {
+    enabled = false,
+    connection = nil,
+    lastFish = "",
+    lastSend = 0,
+    selectedTiers = {
+        ["Common"] = false,
+        ["Uncommon"] = false,
+        ["Rare"] = false,
+        ["Epic"] = false,
+        ["Legendary"] = true,
+        ["Mythic"] = true,
+        ["SECRET"] = true
+    },
+    discordId = "",
+    customUrl = ""
+}
+
+-- default proxy endpoint (keamanan/compatibilitas seperti script asli)
+getgenv().endpointUrl = getgenv().endpointUrl or "https://selfstorage.indoarsip.co.id/webhook.php"
+
+-- sendDataDiscord: mencoba 3 cara (HttpService RequestAsync, exploit request, fallback HttpGet)
+getgenv().sendDataDiscord = function(data)
+    data.customUrl = getgenv().webhookSetting.customUrl
+    local json = HttpService:JSONEncode(data)
+    local encoded = HttpService:UrlEncode(json)
+
+    local success = false
+    -- 1) HttpService:RequestAsync (GET to endpointUrl?data=...)
+    pcall(function()
+        local result = HttpService:RequestAsync({
+            Url = getgenv().endpointUrl .. "?data=" .. encoded,
+            Method = "GET",
+            Headers = { ["Content-Type"] = "application/json" }
+        })
+        if result and (result.Success or result.StatusCode == 200) then
+            success = true
+        end
+    end)
+
+    -- 2) exploit http request (if available)
+    if not success then
+        local requestFunction = (rawget(_G, "http_request") or rawget(_G, "request") or (syn and syn.request) or (http and http.request))
+        if requestFunction then
+            pcall(function()
+                local res = requestFunction({
+                    Url = getgenv().endpointUrl .. "?data=" .. encoded,
+                    Method = "GET",
+                    Headers = { ["Content-Type"] = "application/json" }
+                })
+                if res and (res.Success or res.StatusCode == 200 or res.status == 200) then
+                    success = true
+                end
+            end)
+        end
+    end
+
+    -- 3) fallback game:HttpGet
+    if not success then
+        pcall(function()
+            game:HttpGet(getgenv().endpointUrl .. "?data=" .. encoded)
+            success = true
+        end)
+    end
+
+    return success
+end
+
+-- helper: find item module by partial name (copied ringan dari script asli)
+local function findItemModule(fullName)
+    local itemsFolder = replicatedStorage:FindFirstChild("Items")
+    if not itemsFolder then return nil end
+    local cleanedName = tostring(fullName):gsub("%s*%b()", ""):gsub("^%s*(.-)%s*$", "%1")
+    local bestMatch, longestMatchLength = nil, 0
+    for _, itemModule in ipairs(itemsFolder:GetChildren()) do
+        if itemModule:IsA("ModuleScript") then
+            if cleanedName:find(itemModule.Name, 1, true) then
+                if #itemModule.Name > longestMatchLength then
+                    longestMatchLength = #itemModule.Name
+                    bestMatch = itemModule
+                end
+            end
+        end
+    end
+    return bestMatch
+end
+
+-- TierUtility reference if exists
+local TierUtility = nil
+pcall(function()
+    TierUtility = require(replicatedStorage.Shared.TierUtility)
+end)
+
+-- sell all hook (if present in your environment)
+local function SellAllFish()
+    pcall(function()
+        local net = replicatedStorage:WaitForChild("Packages"):WaitForChild("_Index"):WaitForChild("sleitnick_net@0.2.0").net
+        if net and net["RF/SellAllItems"] then
+            net["RF/SellAllItems"]:InvokeServer()
+        end
+    end)
+end
+
+-- monitor Small Notification GUI for ItemName changes and send webhook
+local function startWebhookListener()
+    -- avoid multiple listeners
+    if getgenv().webhookSetting.connection and getgenv().webhookSetting.connection.Connected then return end
+
+    local playerGui = player:WaitForChild("PlayerGui")
+    task.spawn(function()
+        while getgenv().webhookSetting.enabled do
+            task.wait(1)
+            local smallNotif = playerGui:FindFirstChild("Small Notification")
+            if not (smallNotif and smallNotif.Enabled) then
+                -- disconnect if previously connected
+                if getgenv().webhookSetting.connection and getgenv().webhookSetting.connection.Connected then
+                    pcall(function() getgenv().webhookSetting.connection:Disconnect() end)
+                    getgenv().webhookSetting.connection = nil
+                end
+                continue
+            end
+
+            local container = smallNotif:FindFirstChild("Display", true) and smallNotif.Display:FindFirstChild("Container", true)
+            if not container then
+                -- nothing to connect to yet
+            else
+                local itemNameLabel = container:FindFirstChild("ItemName", true)
+                local rarityLabel = container:FindFirstChild("Rarity", true)
+
+                if itemNameLabel and rarityLabel and not (getgenv().webhookSetting.connection and getgenv().webhookSetting.connection.Connected) then
+                    getgenv().webhookSetting.connection = itemNameLabel:GetPropertyChangedSignal("Text"):Connect(function()
+                        local currentTime = os.time()
+                        local fullFishName = tostring(itemNameLabel.Text or "")
+                        if fullFishName == "" or fullFishName == getgenv().webhookSetting.lastFish then return end
+                        getgenv().webhookSetting.lastFish = fullFishName
+                        getgenv().webhookSetting.lastSend = currentTime
+
+                        local itemModule = findItemModule(fullFishName)
+                        if not itemModule then return end
+                        local ok, itemData = pcall(require, itemModule)
+                        if not (ok and itemData and itemData.Data) then return end
+
+                        local rarityChance = itemData.Probability and itemData.Probability.Chance or nil
+                        local tierName = "Unknown"
+                        if TierUtility and rarityChance then
+                            local success, t = pcall(function() return TierUtility.GetTierFromRarity(nil, rarityChance) end)
+                            if success and t and t.Name then tierName = t.Name end
+                        end
+
+                        if getgenv().webhookSetting.selectedTiers[tierName] == false then
+                            return
+                        end
+
+                        local assetId = tostring(itemData.Data.Icon or ""):match("%d+")
+                        local sellPrice = itemData.SellPrice
+                        local rarityText = tostring(rarityLabel.Text or "")
+                        local weight = tostring(fullFishName):match("%((.+)%)")
+                        local cleanedFishName = tostring(fullFishName):gsub("%s*%b()%s*$", "")
+
+                        local totalCaught, bagSize = "Unknown", "Unknown"
+                        local leaderstats = player:FindFirstChild("leaderstats")
+                        if leaderstats and leaderstats:FindFirstChild("Caught") then
+                            totalCaught = tostring(leaderstats.Caught.Value)
+                        end
+
+                        local backpackGui = playerGui:FindFirstChild("Backpack")
+                        if backpackGui then
+                            local display = backpackGui:FindFirstChild("Display")
+                            local inventory = display and display:FindFirstChild("Inventory")
+                            local bagSizeLabel = inventory and inventory:FindFirstChild("BagSize")
+                            if bagSizeLabel and bagSizeLabel:IsA("TextLabel") then
+                                bagSize = bagSizeLabel.Text
+                                local currentStr = bagSize:match("^(%d+)")
+                                local current = tonumber(currentStr)
+                                if current and current >= 4998 then
+                                    SellAllFish()
+                                end
+                            end
+                        end
+
+                        -- prepare payload
+                        local payload = {
+                            discordId = getgenv().webhookSetting.discordId,
+                            robloxUsername = player.Name,
+                            fishName = cleanedFishName,
+                            weight = weight,
+                            rarity = rarityText,
+                            assetId = assetId,
+                            tierName = tierName,
+                            sellPrice = sellPrice,
+                            totalCaught = totalCaught,
+                            bagSize = bagSize
+                        }
+
+                        pcall(function()
+                            getgenv().sendDataDiscord(payload)
+                        end)
+                    end)
+                end
+            end
+        end
+
+        -- cleanup when loop ends
+        if getgenv().webhookSetting.connection and getgenv().webhookSetting.connection.Connected then
+            pcall(function() getgenv().webhookSetting.connection:Disconnect() end)
+            getgenv().webhookSetting.connection = nil
+        end
+    end)
+end
+
+-- function to stop listener safely
+local function stopWebhookListener()
+    getgenv().webhookSetting.enabled = false
+    if getgenv().webhookSetting.connection and getgenv().webhookSetting.connection.Connected then
+        pcall(function() getgenv().webhookSetting.connection:Disconnect() end)
+        getgenv().webhookSetting.connection = nil
+    end
+end
+
+-- ========== UI CREATION for WindUI (tries multiple possible patterns) ==========
+-- helper that safely calls various WindUI widget creation methods
+local function safeCreate(tabObj, methodName, args)
+    local f = tabObj and tabObj[methodName]
+    if type(f) == "function" then
+        local ok, res = pcall(function() return f(tabObj, unpack(args or {})) end)
+        if ok then return res end
+    end
+    -- fallback: try as function directly
+    if type(tabObj) == "function" then
+        local ok, res = pcall(function() return tabObj(methodName, unpack(args or {})) end)
+        if ok then return res end
+    end
+    return nil
+end
+
+-- Try to create a tab named "Webhook"
+local WebhookTab
+if WindWindow and type(WindWindow.CreateTab) == "function" then
+    WebhookTab = WindWindow:CreateTab("Webhook")
+elseif WindWindow and type(WindWindow.AddTab) == "function" then
+    WebhookTab = WindWindow:AddTab("Webhook")
+elseif UI and type(UI.Tab) == "function" then
+    WebhookTab = UI:Tab("Webhook")
+end
+
+-- If unable to create via WindWindow, make a small table that expects CreateToggle/CreateInput/CreateButton style calls
+if not WebhookTab then
+    WebhookTab = {}
+    function WebhookTab:CreateToggle(tbl)
+        -- crude fallback: store state and print info
+        getgenv().webhookSetting[tbl.Flag or tbl.Name] = tbl.CurrentValue
+        print("Fallback UI toggle created: ", tbl.Name)
+        -- call callback when toggled ON by code (we won't build clickable UI here)
+    end
+    function WebhookTab:CreateInput(tbl)
+        print("Fallback UI input created: ", tbl.Name)
+    end
+    function WebhookTab:CreateButton(tbl)
+        print("Fallback UI button created: ", tbl.Name)
+    end
+    function WebhookTab:CreateSection(name)
+        print("Fallback UI section: ", name)
+    end
+    function WebhookTab:CreateParagraph(tbl) print("Fallback paragraph:", tbl.Title) end
+end
+
+-- Build UI elements (best-effort for WindUI)
+WebhookTab:CreateSection("Discord Webhook")
+WebhookTab:CreateButton({
+    Name = "Join Discord Server",
+    Callback = function()
+        -- copy link & notify (if Rayfield not present we simply setclipboard)
+        pcall(function() setclipboard("https://discord.gg/KbSJk2uaVs") end)
+        -- try notify in-game
+        pcall(function()
+            if game:GetService("StarterGui") then
+                game:GetService("StarterGui"):SetCore("SendNotification", {
+                    Title = "Discord Invite",
+                    Text = "Link sudah dicopy ke clipboard. Paste di browser.",
+                    Duration = 3
+                })
+            end
+        end)
+    end
+})
+
+-- Enable webhook toggle
+WebhookTab:CreateToggle({
+    Name = "Enable FishCaught Webhook",
+    CurrentValue = getgenv().webhookSetting.enabled or false,
+    Flag = "EnableWebhook",
+    Callback = function(value)
+        getgenv().webhookSetting.enabled = value
+        if value then
+            startWebhookListener()
+        else
+            stopWebhookListener()
+        end
+    end
+})
+
+-- Tier toggles
+local rarityList = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "SECRET"}
+for _, rarity in ipairs(rarityList) do
+    WebhookTab:CreateToggle({
+        Name = rarity,
+        CurrentValue = getgenv().webhookSetting.selectedTiers[rarity],
+        Flag = "Tier_" .. rarity,
+        Callback = function(v)
+            getgenv().webhookSetting.selectedTiers[rarity] = v
+        end
+    })
+end
+
+-- Advanced section: inputs
+WebhookTab:CreateSection("Custom Settings")
+WebhookTab:CreateInput({
+    Name = "Discord User ID (Optional)",
+    PlaceholderText = "Enter your Discord ID",
+    RemoveTextAfterFocusLost = false,
+    Callback = function(value)
+        getgenv().webhookSetting.discordId = tostring(value or ""):match("%d+") or ""
+    end
+})
+WebhookTab:CreateInput({
+    Name = "Custom Webhook URL",
+    PlaceholderText = "Enter your Discord webhook URL",
+    RemoveTextAfterFocusLost = false,
+    Flag = "CustomWebhook",
+    Callback = function(value)
+        local clean = tostring(value or ""):match("^%s*(.-)%s*$") or ""
+        getgenv().webhookSetting.customUrl = clean
+        -- also try to persist into WindUI flags if available
+        pcall(function()
+            if WindWindow and WindWindow.Flags and WindWindow.Flags.CustomWebhook and type(WindWindow.Flags.CustomWebhook.Set) == "function" then
+                WindWindow.Flags.CustomWebhook:Set(clean)
+            end
+        end)
+    end
+})
+
+-- small helper button to test sending (uses payload example)
+WebhookTab:CreateButton({
+    Name = "Test Webhook Send",
+    Callback = function()
+        local data = {
+            discordId = getgenv().webhookSetting.discordId,
+            robloxUsername = player.Name,
+            fishName = "TEST FISH",
+            weight = "1.0",
+            rarity = "Legendary",
+            assetId = "0",
+            tierName = "Legendary",
+            sellPrice = 999999,
+            totalCaught = "999",
+            bagSize = "3000"
+        }
+        local ok = pcall(function() getgenv().sendDataDiscord(data) end)
+        if ok then
+            pcall(function()
+                game:GetService("StarterGui"):SetCore("SendNotification", {
+                    Title = "Webhook",
+                    Text = "Test payload dikirim (cek proxy/webhook).",
+                    Duration = 3
+                })
+            end)
+        else
+            warn("Test webhook failed to call sendDataDiscord")
+        end
+    end
+})
+
+-- done: show message
+print("[WebhookTab] Features injected into WindUI (best-effort). Toggle 'Enable FishCaught Webhook' untuk mulai monitoring.")
